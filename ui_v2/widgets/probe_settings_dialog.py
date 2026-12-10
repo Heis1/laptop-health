@@ -132,7 +132,7 @@ class ProbeSettingsDialog(QDialog):
         self.fallback_url.setPlaceholderText("100.64.0.10 or https://100.64.0.10:9821/metrics")
         form.addRow("Fallback address (Tailscale)", self.fallback_url)
 
-        fallback_help = QLabel("Optional. Enter a Tailscale IP or a full HTTPS URL. It is used automatically when the primary address is unreachable, and its certificate must verify.")
+        fallback_help = QLabel("Optional. Used automatically when the LAN path is unavailable. A Tailscale IP keeps validating the primary Pi certificate; a full HTTPS URL validates its own certificate.")
         fallback_help.setObjectName("ProbeSubtitle")
         fallback_help.setWordWrap(True)
         form.addRow("", fallback_help)
@@ -170,6 +170,10 @@ class ProbeSettingsDialog(QDialog):
         self.pihole_example.setObjectName("ProbeSubtitle")
         self.pihole_example.setWordWrap(True)
         form.addRow("", self.pihole_example)
+
+        self.pihole_ca_cert_path = QLineEdit(config.pihole_ca_cert_path)
+        self.pihole_ca_cert_path.setPlaceholderText("Optional Pi-hole CA / self-signed certificate path")
+        form.addRow("Pi-hole CA certificate", self.pihole_ca_cert_path)
 
         self.pihole_password = QLineEdit("")
         self.pihole_password.setEchoMode(QLineEdit.Password)
@@ -374,5 +378,6 @@ class ProbeSettingsDialog(QDialog):
             ca_cert_path=self.ca_cert_path.text().strip(),
             pihole_enabled=self.pihole_enabled.isChecked(),
             pihole_url=_pihole_url_from_host(self.pihole_host.text().strip()) if self.pihole_enabled.isChecked() else "",
+            pihole_ca_cert_path=self.pihole_ca_cert_path.text().strip() if self.pihole_enabled.isChecked() else "",
             pihole_password=self.pihole_password.text().strip() if self.replace_pihole_password.isChecked() else self._existing_pihole_password,
         )

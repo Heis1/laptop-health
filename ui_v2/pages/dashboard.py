@@ -452,6 +452,9 @@ class DashboardPage(QWidget):
             bits.append(f"CPU {cpu_used:.0f}%")
         if mem_used is not None:
             bits.append(f"RAM {mem_used:.0f}%")
+        route = str(payload.get("_laptop_health_route") or "LAN")
+        if route != "LAN":
+            bits.append(f"via {route}")
         pihole_result = self._pihole_results.get(cfg.id)
         if isinstance(pihole_result, dict):
             blocked_pct = metric_as_float(pihole_result.get("blocked_percent"))

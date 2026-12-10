@@ -382,7 +382,8 @@ class RemotePage(QWidget):
         mem_used = metric_as_float(mem.get("used_percent"))
         disk_used = metric_as_float(disk.get("used_percent"))
 
-        status_sub = f"{current.name} • {hostname} • {ip_addr}"
+        route = str(probe_payload.get("_laptop_health_route") or "LAN")
+        status_sub = f"{current.name} • {hostname} • {ip_addr} • via {route}"
         self.status.set_values("Online", status_sub, "green")
 
         cpu_big = "—" if cpu_temp is None else f"{cpu_temp:.0f}°C"
@@ -408,6 +409,11 @@ class RemotePage(QWidget):
                 blocked_pct = metric_as_float(pihole_payload.get("blocked_percent"))
                 queries = metric_as_float(pihole_payload.get("queries_today"))
                 blocked = metric_as_float(pihole_payload.get("ads_blocked_today"))
+                active_clients = metric_as_float(pihole_payload.get("active_clients"))
+                total_clients = metric_as_float(pihole_payload.get("total_clients"))
+                cached_queries = metric_as_float(pihole_payload.get("cached_queries"))
+                unique_domains = metric_as_float(pihole_payload.get("unique_domains"))
+                blocklist_domains = metric_as_float(pihole_payload.get("blocklist_domains"))
                 top_clients = pihole_payload.get("top_clients") if isinstance(pihole_payload.get("top_clients"), list) else []
                 top_domains = pihole_payload.get("top_domains") if isinstance(pihole_payload.get("top_domains"), list) else []
 
@@ -423,12 +429,25 @@ class RemotePage(QWidget):
                     activity_bits.append(f"{blocked:.0f} blocked")
                 if blocked_pct is not None:
                     activity_bits.append(f"{blocked_pct:.1f}% blocked")
+                detail_bits = []
+                if active_clients is not None:
+                    client_label = f"{active_clients:.0f} active"
+                    if total_clients is not None:
+                        client_label += f" / {total_clients:.0f} known clients"
+                    detail_bits.append(client_label)
+                if cached_queries is not None and queries:
+                    detail_bits.append(f"{(cached_queries / queries) * 100:.0f}% cache-served")
+                if unique_domains is not None:
+                    detail_bits.append(f"{unique_domains:.0f} domains queried")
+                if blocklist_domains is not None:
+                    detail_bits.append(f"{blocklist_domains:.0f} blocklist entries")
+                if top_clients:
+                    detail_bits.append("Top clients: " + ", ".join(top_clients))
+                if top_domains:
+                    detail_bits.append("Top domains: " + ", ".join(top_domains))
                 self.pihole_activity.set_values(
                     " • ".join(activity_bits) or "Available",
-                    "Clients: "
-                    + (", ".join(top_clients) if top_clients else "—")
-                    + " • Domains: "
-                    + (", ".join(top_domains) if top_domains else "—"),
+                    " • ".join(detail_bits) or "Pi-hole activity available",
                     "green",
                 )
             else:

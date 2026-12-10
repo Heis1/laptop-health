@@ -108,8 +108,18 @@ class BatteryPage(QWidget):
         self.timer = QTimer(self)
         self.timer.setInterval(30000)
         self.timer.timeout.connect(self.refresh)
+        # This page is constructed while hidden. Start polling and fetch as
+        # soon as it is actually shown, rather than leaving blank cards until
+        # the first 30-second timer interval.
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
         self.timer.start()
-        self.refresh()
+        QTimer.singleShot(0, self.refresh)
+
+    def hideEvent(self, event) -> None:
+        self.timer.stop()
+        super().hideEvent(event)
 
     def refresh(self):
         if not self.isVisible() or self._refresh_in_flight:

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import ipaddress
+import http.client
 import os
 import secrets
 import shutil
+import socket
 import ssl
 import subprocess
 import time
@@ -41,6 +44,7 @@ class ProbeConfig:
     ca_cert_path: str = ""
     pihole_enabled: bool = False
     pihole_url: str = ""
+    pihole_ca_cert_path: str = ""
     pihole_password: str = ""
 
 
@@ -159,6 +163,7 @@ def new_probe_config(*, name: str = "Raspberry Pi") -> ProbeConfig:
         ca_cert_path="",
         pihole_enabled=False,
         pihole_url="",
+        pihole_ca_cert_path="",
         pihole_password="",
     )
 
@@ -177,6 +182,7 @@ def _legacy_env_probe() -> ProbeConfig | None:
         ca_cert_path=(os.getenv("LAPTOP_HEALTH_PI_PROBE_CA_CERT") or "").strip(),
         pihole_enabled=False,
         pihole_url="",
+        pihole_ca_cert_path="",
         pihole_password="",
     )
 
@@ -202,6 +208,7 @@ def _load_legacy_single_probe() -> ProbeConfig | None:
         ca_cert_path=str(data.get("ca_cert_path", env_probe.ca_cert_path if env_probe else "") or "").strip(),
         pihole_enabled=bool(data.get("pihole_enabled", False)),
         pihole_url=str(data.get("pihole_url", "") or "").strip(),
+        pihole_ca_cert_path=str(data.get("pihole_ca_cert_path", "") or "").strip(),
         pihole_password="",
     )
     if not probe.token:
@@ -247,6 +254,7 @@ def load_probe_configs() -> list[ProbeConfig]:
                     ca_cert_path=str(raw.get("ca_cert_path", "") or "").strip(),
                     pihole_enabled=bool(raw.get("pihole_enabled", False)),
                     pihole_url=str(raw.get("pihole_url", "") or "").strip(),
+                    pihole_ca_cert_path=str(raw.get("pihole_ca_cert_path", "") or "").strip(),
                     pihole_password=_load_pihole_password(probe_id),
                 )
             )
@@ -274,6 +282,7 @@ def save_probe_configs(configs: list[ProbeConfig]) -> None:
                 "ca_cert_path": cfg.ca_cert_path,
                 "pihole_enabled": bool(cfg.pihole_enabled),
                 "pihole_url": cfg.pihole_url,
+                "pihole_ca_cert_path": cfg.pihole_ca_cert_path,
             }
             for cfg in configs
         ]
@@ -374,38 +383,95 @@ def _fallback_endpoint_url(fallback: str, primary: str) -> str:
     return urlunsplit(("https", fallback_netloc, primary_parts.path or "/metrics", primary_parts.query, ""))
 
 
+def _is_ip_literal(host: str | None) -> bool:
+    try:
+        ipaddress.ip_address(host or "")
+        return True
+    except ValueError:
+        return False
+
+
+class _SniHTTPSConnection(http.client.HTTPSConnection):
+    """Connect to an IP while validating TLS against the Pi's primary name/IP."""
+
+    def __init__(self, connect_host: str, port: int, server_name: str, context: ssl.SSLContext, timeout: float):
+        super().__init__(connect_host, port=port, timeout=timeout, context=context)
+        self._server_name = server_name
+
+    def connect(self) -> None:
+        raw_socket = socket.create_connection((self.host, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(raw_socket, server_hostname=self._server_name)
+
+
+def _probe_context(config: ProbeConfig) -> ssl.SSLContext:
+    return ssl.create_default_context(cafile=config.ca_cert_path) if config.ca_cert_path else ssl.create_default_context()
+
+
+def _fetch_probe_url(config: ProbeConfig, url: str, *, tls_server_name: str = "") -> dict[str, Any]:
+    req = urllib.request.Request(url)
+    if config.token:
+        req.add_header("Authorization", f"Bearer {config.token}")
+    context = _probe_context(config)
+
+    if not tls_server_name:
+        with urllib.request.urlopen(req, timeout=2.5, context=context) as response:
+            return _read_json_response_limited(response)
+
+    parts = urlsplit(url)
+    if not parts.hostname:
+        raise ValueError("Fallback probe URL has no host")
+    path = urlunsplit(("", "", parts.path or "/metrics", parts.query, ""))
+    headers = dict(req.header_items())
+    headers["Host"] = tls_server_name
+    connection = _SniHTTPSConnection(parts.hostname, parts.port or 443, tls_server_name, context, 2.5)
+    try:
+        connection.request("GET", path, headers=headers)
+        response = connection.getresponse()
+        if response.status < 200 or response.status >= 300:
+            raise urllib.error.HTTPError(url, response.status, response.reason, response.headers, None)
+        return _read_json_response_limited(response)
+    finally:
+        connection.close()
+
+
 def fetch_probe_snapshot(config: ProbeConfig) -> dict[str, Any]:
     primary_url = config.url.strip()
     fallback_url = _fallback_endpoint_url(config.fallback_url, primary_url)
-    urls = [url for url in (primary_url, fallback_url) if url]
-    if not urls:
+    if not primary_url and not fallback_url:
         raise ValueError("Probe URL is empty")
+    primary_parts = urlsplit(primary_url)
+    endpoints = [("LAN", primary_url, "")]
+    if fallback_url:
+        fallback_parts = urlsplit(fallback_url)
+        # A Tailscale IP cannot normally verify a certificate issued to the
+        # primary Pi address. Connect through that IP, but retain strict TLS
+        # verification for the primary certificate identity.
+        verify_name = primary_parts.hostname if _is_ip_literal(fallback_parts.hostname) and primary_parts.hostname else ""
+        endpoints.append(("Tailscale", fallback_url, verify_name))
+
     failures: list[str] = []
-    for index, url in enumerate(urls):
-        label = "Probe URL" if index == 0 else "Fallback probe URL"
+    for route, url, verify_name in endpoints:
+        if not url:
+            continue
         try:
-            _require_https(url, label)
-            req = urllib.request.Request(url)
-            if config.token:
-                req.add_header("Authorization", f"Bearer {config.token}")
-            context = (
-                ssl.create_default_context(cafile=config.ca_cert_path)
-                if config.ca_cert_path
-                else ssl.create_default_context()
-            )
-            with urllib.request.urlopen(req, timeout=2.5, context=context) as response:
-                return _read_json_response_limited(response)
+            _require_https(url, f"{route} probe URL")
+            payload = _fetch_probe_url(config, url, tls_server_name=verify_name)
+            payload["_laptop_health_route"] = route
+            return payload
         except Exception as exc:
-            failures.append(f"{label} ({url}): {exc}")
+            failures.append(f"{route} route ({url}): {exc}")
 
-    raise RuntimeError("; ".join(failures))
+    if fallback_url:
+        raise RuntimeError("Pi Probe is unavailable over both LAN and Tailscale. " + " | ".join(failures))
+    raise RuntimeError("Pi Probe is unavailable over LAN. " + " | ".join(failures))
 
 
-def _ssl_context_for_url(config: ProbeConfig, url: str):
+def _ssl_context_for_url(config: ProbeConfig, url: str, *, ca_cert_path: str = ""):
     if not url.lower().startswith("https://"):
         return None
-    if config.ca_cert_path:
-        return ssl.create_default_context(cafile=config.ca_cert_path)
+    certificate_path = ca_cert_path or config.ca_cert_path
+    if certificate_path:
+        return ssl.create_default_context(cafile=certificate_path)
     return ssl.create_default_context()
 
 
@@ -480,17 +546,23 @@ def fetch_pihole_stats(config: ProbeConfig) -> dict[str, Any]:
         raise ValueError("Pi-hole URL is empty")
     _require_https(base_url, "Pi-hole URL")
 
-    context = _ssl_context_for_url(config, config.pihole_url)
+    pihole_ca_path = config.pihole_ca_cert_path or config.ca_cert_path
+    context = _ssl_context_for_url(config, config.pihole_url, ca_cert_path=pihole_ca_path)
     api_root = _pihole_api_root(config.pihole_url)
     headers: dict[str, str] = {}
 
     if config.pihole_password:
-        auth = _request_json(
-            f"{api_root}/api/auth",
-            method="POST",
-            payload={"password": config.pihole_password},
-            context=context,
-        )
+        try:
+            auth = _request_json(
+                f"{api_root}/api/auth",
+                method="POST",
+                payload={"password": config.pihole_password},
+                context=context,
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code in {401, 403}:
+                raise RuntimeError("Pi-hole authentication failed. Update the saved Pi-hole password in Probe Settings.") from exc
+            raise RuntimeError(f"Pi-hole authentication request failed: HTTP {exc.code}") from exc
         session = auth.get("session") if isinstance(auth.get("session"), dict) else {}
         sid = str(session.get("sid") or "").strip()
         csrf = str(session.get("csrf") or "").strip()
@@ -537,13 +609,24 @@ def fetch_pihole_stats(config: ProbeConfig) -> dict[str, Any]:
     elif "dns_queries_today" in summary or "ads_blocked_today" in summary or "queries" in summary:
         status = "enabled"
 
+    queries_summary = summary.get("queries") if isinstance(summary.get("queries"), dict) else {}
+    clients_summary = summary.get("clients") if isinstance(summary.get("clients"), dict) else {}
+    gravity_summary = summary.get("gravity") if isinstance(summary.get("gravity"), dict) else {}
+    total_queries = summary.get("dns_queries_today") or queries_summary.get("total") or summary.get("queries")
+    blocked_queries = summary.get("ads_blocked_today") or queries_summary.get("blocked") or summary.get("blocked")
+    blocked_percent = summary.get("ads_percentage_today") or queries_summary.get("percent_blocked") or summary.get("blocked_percent")
+
     result = {
         "status": status or "unknown",
-        "queries_today": metric_as_float(summary.get("dns_queries_today") or summary.get("queries")),
-        "ads_blocked_today": metric_as_float(summary.get("ads_blocked_today") or summary.get("blocked")),
-        "blocked_percent": metric_as_float(summary.get("ads_percentage_today") or summary.get("blocked_percent")),
-        "unique_clients": metric_as_float(summary.get("unique_clients") or summary.get("clients")),
-        "top_clients": _parse_top_map(summary, "top_sources", "clients", "top_clients"),
+        "queries_today": metric_as_float(total_queries),
+        "ads_blocked_today": metric_as_float(blocked_queries),
+        "blocked_percent": metric_as_float(blocked_percent),
+        "active_clients": metric_as_float(clients_summary.get("active")),
+        "total_clients": metric_as_float(clients_summary.get("total") or summary.get("unique_clients") or summary.get("clients")),
+        "cached_queries": metric_as_float(queries_summary.get("cached")),
+        "unique_domains": metric_as_float(queries_summary.get("unique_domains")),
+        "blocklist_domains": metric_as_float(gravity_summary.get("domains_being_blocked")),
+        "top_clients": _parse_top_map(summary, "top_sources", "top_clients"),
         "top_domains": _parse_top_map(summary, "top_ads", "top_queries", "domains", "top_domains"),
     }
     _PIHOLE_CACHE[config.id] = (time.time(), result)
